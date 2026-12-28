@@ -49,7 +49,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
 
         auto req = web::WebRequest();
         req.bodyString(data);
-        req.timeout(std::chrono::seconds(5));
+        req.timeout(asp::Duration::fromSecs(5));
         m_fields->task.spawn(req.post(url), [this, mine](web::WebResponse res) {
             if (!res.ok() || m_playbackMode != PlaybackMode::Not) return;
             auto body = res.string();
