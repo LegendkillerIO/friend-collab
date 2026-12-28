@@ -1,0 +1,15 @@
+{
+  "geode": "6.0.0",
+  "gd": { "win": "2.2091", "android": "2.2091" },
+  "version": "v0.1.0",
+  "id": "friends.collab",
+  "name": "Friend Collab",
+  "developer": "friends",
+  "description": "Build one level together: each player owns one editor layer.",
+  "settings": {
+    "enabled": { "type": "bool", "name": "Enable sync", "description": "Only turn on while in a COPY of your collab level.", "default": false },
+    "server": { "type": "string", "name": "Server address", "default": "http://127.0.0.1:8765" },
+    "room": { "type": "string", "name": "Room code (same for everyone)", "filter": "abcdefghijklmnopqrstuvwxyz0123456789", "default": "changeme" },
+    "part": { "type": "int", "name": "My editor layer (different for everyone)", "default": 1, "min": 1, "max": 8 }
+  }
+}
