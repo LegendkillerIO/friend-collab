@@ -1,6 +1,8 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/LevelBrowserLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/EditLevelLayer.hpp>
+#include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
@@ -22,7 +24,18 @@ static int randomInt(int min, int max) {
     return std::uniform_int_distribution<int>(min, max)(gen);
 }
 
-static void openShared(std::string const& code) {
+static bool s_hosting = false; // only the host uploads its song, settings and colors first
+
+static std::string newCode() {
+    std::string code;
+    for (int i = 0; i < 10; i++) code += "abcdefghjkmnpqrstuvwxyz23456789"[randomInt(0, 30)];
+    utils::clipboard::write(code);
+    Notification::create("Room code copied, send it to your friends")->show();
+    return code;
+}
+
+static void openShared(std::string const& code, bool host, GJGameLevel* source = nullptr) {
+    s_hosting = host;
     std::string name = "Collab " + code;
     GJGameLevel* level = nullptr;
     for (auto l : CCArrayExt<GJGameLevel*>(LocalLevelManager::sharedState()->m_localLevels)) {
@@ -31,16 +44,82 @@ static void openShared(std::string const& code) {
     if (!level) {
         level = GameLevelManager::sharedState()->createNewLevel();
         level->m_levelName = name;
+        if (source) { // a copy, so the original stays untouched
+            level->m_levelString = source->m_levelString;
+            level->m_audioTrack = source->m_audioTrack;
+            level->m_songID = source->m_songID;
+            level->m_songIDs = source->m_songIDs;
+            level->m_sfxIDs = source->m_sfxIDs;
+        }
     }
     CCDirector::sharedDirector()->replaceScene(
         CCTransitionFade::create(.5f, LevelEditorLayer::scene(level, false)));
 }
 
+// list of your own editor levels, five per page
+class PickPopup : public geode::Popup {
+    std::vector<GJGameLevel*> m_levels;
+    CCMenu* m_list = nullptr;
+    int m_page = 0;
+
+    bool init() {
+        if (!Popup::init(300.f, 250.f)) return false;
+        this->setTitle("Pick a level", "goldFont.fnt");
+        for (auto l : CCArrayExt<GJGameLevel*>(LocalLevelManager::sharedState()->m_localLevels)) {
+            if (!std::string(l->m_levelName).starts_with("Collab ")) m_levels.push_back(l);
+        }
+        m_list = CCMenu::create();
+        m_list->setPosition({0.f, 0.f});
+        m_mainLayer->addChild(m_list);
+        this->showPage();
+        return true;
+    }
+
+    CCMenuItemSpriteExtra* button(char const* text, CCPoint pos, SEL_MenuHandler action) {
+        auto item = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create(text, "bigFont.fnt", "GJ_button_01.png"), this, action);
+        item->setScale(.65f);
+        item->m_baseScale = .65f;
+        item->setPosition(pos);
+        m_list->addChild(item);
+        return item;
+    }
+
+    void showPage() {
+        m_list->removeAllChildren();
+        float middle = m_mainLayer->getContentSize().width / 2;
+        for (int row = 0; row < 5; row++) {
+            int i = m_page * 5 + row;
+            if (i >= static_cast<int>(m_levels.size())) break;
+            std::string name = m_levels[i]->m_levelName;
+            this->button(name.c_str(), {middle, 195.f - row * 33.f},
+                menu_selector(PickPopup::onPick))->setTag(i);
+        }
+        if (m_page > 0) this->button("<", {35.f, 25.f}, menu_selector(PickPopup::onPrev));
+        if ((m_page + 1) * 5 < static_cast<int>(m_levels.size()))
+            this->button(">", {265.f, 25.f}, menu_selector(PickPopup::onNext));
+    }
+
+    void onPrev(CCObject*) { m_page--; this->showPage(); }
+    void onNext(CCObject*) { m_page++; this->showPage(); }
+    void onPick(CCObject* sender) {
+        openShared(newCode(), true, m_levels[static_cast<CCNode*>(sender)->getTag()]);
+    }
+
+public:
+    static PickPopup* create() {
+        auto ret = new PickPopup;
+        if (ret->init()) { ret->autorelease(); return ret; }
+        delete ret;
+        return nullptr;
+    }
+};
+
 class CollabPopup : public geode::Popup {
     TextInput* m_input = nullptr;
 
     bool init() {
-        if (!Popup::init(260.f, 170.f)) return false;
+        if (!Popup::init(260.f, 190.f)) return false;
         this->setTitle("Friend Collab", "goldFont.fnt");
         auto size = m_mainLayer->getContentSize();
 
@@ -51,13 +130,13 @@ class CollabPopup : public geode::Popup {
         m_mainLayer->addChild(m_input);
 
         auto host = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Host", "goldFont.fnt", "GJ_button_01.png"), this, menu_selector(CollabPopup::onHost));
-        host->setPosition({size.width / 2 - 60, 40.f});
+            ButtonSprite::create("New level", "goldFont.fnt", "GJ_button_01.png"), this, menu_selector(CollabPopup::onHost));
+        host->setPosition({size.width / 2 - 55, 35.f});
         m_buttonMenu->addChild(host);
 
         auto join = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Join", "goldFont.fnt", "GJ_button_02.png"), this, menu_selector(CollabPopup::onJoin));
-        join->setPosition({size.width / 2 + 70, 40.f});
+        join->setPosition({size.width / 2 + 75, 35.f});
         m_buttonMenu->addChild(join);
 
         auto paste = CCMenuItemSpriteExtra::create(
@@ -66,17 +145,20 @@ class CollabPopup : public geode::Popup {
         paste->m_baseScale = .6f;
         paste->setPosition({size.width / 2, 65.f});
         m_buttonMenu->addChild(paste);
+
+        auto mine = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Use my level", "goldFont.fnt", "GJ_button_03.png"),
+            this, menu_selector(CollabPopup::onMine));
+        mine->setScale(.7f);
+        mine->m_baseScale = .7f;
+        mine->setPosition({size.width / 2, 125.f});
+        m_buttonMenu->addChild(mine);
         return true;
     }
 
-    void onHost(CCObject*) {
-        std::string code;
-        char const* chars = "abcdefghjkmnpqrstuvwxyz23456789";
-        for (int i = 0; i < 10; i++) code += chars[randomInt(0, 30)];
-        utils::clipboard::write(code);
-        Notification::create("Room code copied, send it to your friends")->show();
-        openShared(code);
-    }
+    void onHost(CCObject*) { openShared(newCode(), true); }
+
+    void onMine(CCObject*) { PickPopup::create()->show(); }
 
     void onPaste(CCObject*) {
         m_input->setString(utils::clipboard::read());
@@ -88,7 +170,7 @@ class CollabPopup : public geode::Popup {
             FLAlertLayer::create("Join", "Enter the room code from your host.", "OK")->show();
             return;
         }
-        openShared(code);
+        openShared(code, false);
     }
 
 public:
@@ -98,6 +180,21 @@ public:
         delete ret;
         return nullptr;
     }
+};
+
+class $modify(CollabLevelPage, EditLevelLayer) {
+    bool init(GJGameLevel* level) {
+        if (!EditLevelLayer::init(level)) return false;
+        if (std::string(level->m_levelName).starts_with("Collab ")) return true;
+        auto button = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Host", "goldFont.fnt", "GJ_button_03.png"), this,
+            menu_selector(CollabLevelPage::onHostThis));
+        auto menu = CCMenu::createWithItem(button);
+        menu->setPosition({45.f, 100.f});
+        this->addChild(menu, 10);
+        return true;
+    }
+    void onHostThis(CCObject*) { openShared(newCode(), true, m_level); }
 };
 
 class $modify(CollabBrowser, LevelBrowserLayer) {
@@ -114,6 +211,12 @@ class $modify(CollabBrowser, LevelBrowserLayer) {
     void onCollab(CCObject*) { CollabPopup::create()->show(); }
 };
 
+struct Cursor {
+    CCNode* node = nullptr;
+    CCPoint target, shown; // level coordinates
+    std::string name;
+};
+
 struct Synced {
     Ref<GameObject> obj;
     std::string data;
@@ -125,8 +228,13 @@ class $modify(CollabEditor, LevelEditorLayer) {
         std::string room, session, song;
         std::map<std::string, Synced> objects;
         std::map<std::string, std::string> pending; // id -> data ("" = deleted)
-        std::map<std::string, CCNode*> cursors;
-        std::string settings, colors;
+        std::map<std::string, Cursor> cursors;
+        std::map<std::string, std::vector<std::string>> selections; // player -> object ids
+        std::string mySelection, guides;
+        CCDrawNode* boxes = nullptr;
+        bool host = false;
+        std::string settings;
+        std::map<int, std::string> colors;
         int tick = 0;
         CCLabelBMFont* players = nullptr;
         int64_t since = 0;
@@ -140,10 +248,20 @@ class $modify(CollabEditor, LevelEditorLayer) {
 
         auto f = m_fields.self();
         f->room = name.substr(7);
-        f->session = fmt::format("s{}", randomInt(100000000, 999999999));
+        f->host = s_hosting;
+        s_hosting = false;
+        auto client = Mod::get()->getSavedValue<std::string>("client");
+        if (client.empty()) {
+            client = fmt::format("c{}", randomInt(100000000, 999999999));
+            Mod::get()->setSavedValue("client", client);
+        }
+        f->session = fmt::format("{}-{}", client, randomInt(100000000, 999999999));
         f->song = this->songData();
         f->settings = this->settingsData();
         f->colors = this->colorData();
+        f->guides = m_levelSettings->m_guidelineString;
+        f->boxes = CCDrawNode::create();
+        m_objectLayer->addChild(f->boxes, 9999);
 
         auto win = CCDirector::sharedDirector()->getWinSize();
         f->players = CCLabelBMFont::create("Connecting...", "chatFont.fnt");
@@ -152,7 +270,8 @@ class $modify(CollabEditor, LevelEditorLayer) {
         f->players->setScale(.6f);
         this->addChild(f->players, 100);
 
-        this->schedule(schedule_selector(CollabEditor::syncTick), .5f);
+        this->schedule(schedule_selector(CollabEditor::syncTick), .25f);
+        this->schedule(schedule_selector(CollabEditor::drawCursors));
         return true;
     }
 
@@ -190,17 +309,20 @@ class $modify(CollabEditor, LevelEditorLayer) {
 
     static std::vector<int> channels() {
         std::vector<int> ids = {1000, 1001, 1002, 1003, 1004, 1009, 1013, 1014};
-        for (int i = 1; i < 100; i++) ids.push_back(i);
+        for (int i = 1; i < 1000; i++) ids.push_back(i);
         return ids;
     }
 
-    std::string colorData() {
-        std::string out;
+    std::map<int, std::string> colorData() {
+        std::map<int, std::string> out;
         for (int id : channels()) {
             auto c = m_effectManager->getColorAction(id);
             if (!c) continue;
-            out += fmt::format("{},{},{},{},{},{};", id, c->m_fromColor.r, c->m_fromColor.g,
-                c->m_fromColor.b, int(c->m_blending), c->m_fromOpacity);
+            auto hsv = c->m_copyHSV;
+            out[id] = fmt::format("{},{},{},{},{},{},{},{},{},{},{},{};", id, c->m_fromColor.r,
+                c->m_fromColor.g, c->m_fromColor.b, int(c->m_blending), c->m_fromOpacity,
+                c->m_copyID, hsv.h, hsv.s, hsv.v, int(hsv.absoluteSaturation),
+                int(hsv.absoluteBrightness));
         }
         return out;
     }
@@ -208,14 +330,28 @@ class $modify(CollabEditor, LevelEditorLayer) {
     void applyColors(std::string const& data) {
         for (auto const& entry : utils::string::split(data, ";")) {
             auto v = utils::string::split(entry, ",");
-            if (v.size() != 6) continue;
+            if (v.size() != 12) continue;
             auto num = [&](int i) { return utils::numFromString<float>(v[i]).unwrapOr(0.f); };
-            auto c = m_effectManager->getColorAction(int(num(0)));
-            if (!c) continue;
+            int id = int(num(0));
+            auto c = m_effectManager->getColorAction(id);
+            if (!c) {
+                c = ColorAction::create();
+                c->m_colorID = id;
+            }
             c->m_fromColor = {GLubyte(num(1)), GLubyte(num(2)), GLubyte(num(3))};
             c->m_color = c->m_fromColor;
+            c->m_toColor = c->m_fromColor;
             c->m_blending = num(4) != 0;
             c->m_fromOpacity = num(5);
+            c->m_toOpacity = num(5);
+            c->m_copyID = int(num(6));
+            c->m_copyHSV.h = num(7);
+            c->m_copyHSV.s = num(8);
+            c->m_copyHSV.v = num(9);
+            c->m_copyHSV.absoluteSaturation = num(10) != 0;
+            c->m_copyHSV.absoluteBrightness = num(11) != 0;
+            c->m_copyColorCalculated = false;
+            m_effectManager->setColorAction(c, id); // always register the channel
         }
     }
 
@@ -251,22 +387,62 @@ class $modify(CollabEditor, LevelEditorLayer) {
         }
         auto settings = this->settingsData();
         if (settings != f->settings) f->pending["settings"] = f->settings = settings;
-        auto colors = this->colorData();
-        if (colors != f->colors) f->pending["colors"] = f->colors = colors;
+        std::string guides = m_levelSettings->m_guidelineString;
+        if (guides != f->guides) f->pending["guides"] = f->guides = guides;
+        for (auto& [id, value] : this->colorData()) {
+            auto& old = f->colors[id];
+            if (old == value) continue;
+            // don't upload untouched white channels
+            bool untouched = old.empty() && id < 1000 &&
+                value.starts_with(fmt::format("{},255,255,255,0,1,0,", id));
+            old = value;
+            if (!untouched) f->pending[fmt::format("color:{}", id)] = value;
+        }
     }
 
     void syncTick(float) {
         auto f = m_fields.self();
         if (m_playbackMode != PlaybackMode::Not || f->task.isPending()) return;
-        // scan once a second, send the cursor twice a second
-        if (f->since > 0 && ++f->tick % 2 == 0) this->scan();
+        // scan twice a second, send the cursor up to four times a second
+        // big levels are scanned less often to avoid lag
+        int every = 2 + m_objects->count() / 1500;
+        if (f->since > 0 && ++f->tick % every == 0) this->scan();
 
+        f->task.spawn(this->makeRequest().post(SERVER),
+            [this](web::WebResponse res) { this->onSync(res); });
+    }
+
+    // send the latest edits when the pause menu opens, before the editor can close
+    void flush() {
+        auto f = m_fields.self();
+        if (f->room.empty() || f->since == 0) return;
+        this->scan();
+        static auto* holder = new async::TaskHolder<web::WebResponse>();
+        holder->spawn(this->makeRequest().post(SERVER), [](web::WebResponse) {});
+    }
+
+    web::WebRequest makeRequest() {
+        auto f = m_fields.self();
         auto screen = CCDirector::sharedDirector()->getWinSize() / 2;
         CCPoint pointer = {screen.width, screen.height};
 #ifdef GEODE_IS_DESKTOP
         pointer = geode::cocos::getMousePos();
 #endif
         auto cursor = m_objectLayer->convertToNodeSpace(pointer);
+
+        std::string selected;
+        std::map<GameObject*, std::string> ids;
+        auto picked = m_editorUI->getSelectedObjects();
+        if (picked && picked->count() > 0 && picked->count() <= 100) {
+            for (auto& [id, o] : f->objects) ids[o.obj.data()] = id;
+            for (auto obj : CCArrayExt<GameObject*>(picked)) {
+                if (ids.count(obj)) selected += ids[obj] + ",";
+            }
+        }
+        if (f->since > 0 && selected != f->mySelection) {
+            f->mySelection = selected;
+            f->pending["sel:" + f->session.substr(0, 10)] = selected;
+        }
 
         auto ops = matjson::Value::array();
         for (auto& [id, data] : f->pending) {
@@ -280,9 +456,8 @@ class $modify(CollabEditor, LevelEditorLayer) {
             {"room", f->room}, {"name", name}, {"session", f->session},
             {"since", f->since}, {"ops", ops}, {"x", cursor.x}, {"y", cursor.y}
         }));
-        req.timeout(asp::Duration::fromSecs(10));
-        f->task.spawn(req.post(SERVER),
-            [this](web::WebResponse res) { this->onSync(res); });
+        req.timeout(asp::Duration::fromSecs(30));
+        return req;
     }
 
     void onSync(web::WebResponse& res) {
@@ -299,11 +474,17 @@ class $modify(CollabEditor, LevelEditorLayer) {
         f->pending.clear();
 
         // joining a room that has content: the server copy replaces the local one
-        if (first && json["ops"].size() > 0) {
+        bool hasObjects = false;
+        for (auto& op : json["ops"]) {
+            auto id = op["id"].asString().unwrapOr("");
+            if (id != "song" && id != "settings" && id != "guides" &&
+                !id.starts_with("color:") && !id.starts_with("sel:")) hasObjects = true;
+        }
+        if (first && hasObjects) {
             m_editorUI->deselectAll();
             std::vector<GameObject*> old;
             for (auto obj : CCArrayExt<GameObject*>(m_objects)) old.push_back(obj);
-            for (auto obj : old) this->removeObject(obj, true);
+            for (auto obj : old) this->removeSafe(obj);
             f->objects.clear();
         }
 
@@ -313,8 +494,28 @@ class $modify(CollabEditor, LevelEditorLayer) {
             auto who = op["name"].asString().unwrapOr("?");
             if (id == "song") this->applySong(data);
             else if (id == "settings") { this->applySettings(data); f->settings = this->settingsData(); }
-            else if (id == "colors") { this->applyColors(data); f->colors = this->colorData(); }
+            else if (id == "guides") {
+                m_levelSettings->m_guidelineString = data;
+                f->guides = data;
+            }
+            else if (id.starts_with("sel:")) {
+                f->selections[id.substr(4)] = utils::string::split(data, ",");
+            }
+            else if (id.starts_with("color:")) {
+                this->applyColors(data);
+                int channel = utils::numFromString<int>(id.substr(6)).unwrapOr(0);
+                f->colors[channel] = this->colorData()[channel];
+            }
             else if (!id.empty()) this->applyObject(id, data);
+        }
+
+        if (first && f->host) {
+            std::set<std::string> received;
+            for (auto& op : json["ops"]) received.insert(op["id"].asString().unwrapOr(""));
+            if (!received.count("song")) f->song = "";
+            if (!received.count("settings")) f->settings = "";
+            if (!received.count("guides")) f->guides = "";
+            if (!received.count("color:1000")) f->colors.clear();
         }
 
         // since = 1 means "connected" even while the room is still empty
@@ -327,6 +528,11 @@ class $modify(CollabEditor, LevelEditorLayer) {
             auto session = p["session"].asString().unwrapOr("");
             text += "\n" + name;
             if (session == f->session) { text += " (you)"; continue; }
+            // an earlier visit of yours that the server still lists
+            if (session.starts_with(f->session.substr(0, 11))) {
+                text.erase(text.size() - name.size() - 1);
+                continue;
+            }
             online.insert(session);
             this->moveCursor(session, name, {
                 static_cast<float>(p["x"].asDouble().unwrapOr(0)),
@@ -334,33 +540,61 @@ class $modify(CollabEditor, LevelEditorLayer) {
         }
         for (auto it = f->cursors.begin(); it != f->cursors.end();) {
             if (online.count(it->first)) { ++it; continue; }
-            it->second->removeFromParent();
+            it->second.node->removeFromParent();
             it = f->cursors.erase(it);
         }
         f->players->setString(text.c_str());
     }
 
     void moveCursor(std::string const& session, std::string const& name, CCPoint pos) {
-        auto& node = m_fields->cursors[session];
-        if (!node) {
-            auto color = playerColor(name);
-            node = CCNode::create();
+        auto& c = m_fields->cursors[session];
+        if (!c.node) {
+            auto fill = ccc4FFromccc3B(playerColor(name));
+            ccColor4F white = {1.f, 1.f, 1.f, 1.f};
+            c.node = CCNode::create();
+            c.name = name;
             auto arrow = CCDrawNode::create();
-            CCPoint points[] = {{0.f, 0.f}, {0.f, -18.f}, {13.f, -13.f}};
-            arrow->drawPolygon(points, 3, ccc4FFromccc3B(color), 1.f, {0.f, 0.f, 0.f, 1.f});
-            node->addChild(arrow);
+            CCPoint p[] = {{0, 0}, {0, -17}, {4, -13}, {7, -20}, {10, -19}, {7, -12}, {12, -12}};
+            CCPoint parts[3][3] = {{p[0], p[1], p[2]}, {p[0], p[2], p[5]}, {p[0], p[5], p[6]}};
+            for (auto& t : parts) arrow->drawPolygon(t, 3, fill, 0.f, fill);
+            CCPoint tail[] = {p[2], p[3], p[4], p[5]};
+            arrow->drawPolygon(tail, 4, fill, 0.f, fill);
+            for (int i = 0; i < 7; i++) arrow->drawSegment(p[i], p[(i + 1) % 7], .7f, white);
+            c.node->addChild(arrow);
             auto label = CCLabelBMFont::create(name.c_str(), "bigFont.fnt");
-            label->setScale(.35f);
-            label->setColor(color);
-            label->setAnchorPoint({.5f, 0.f});
-            label->setPosition({0.f, 3.f});
-            node->addChild(label);
-            node->setPosition(pos);
-            m_objectLayer->addChild(node, 10000);
+            label->setScale(.3f);
+            label->setAnchorPoint({0.f, 0.f});
+            label->setPosition({4.f, 2.f});
+            c.node->addChild(label);
+            this->addChild(c.node, 100);
+            c.shown = pos;
         }
-        node->setScale(1.f / m_objectLayer->getScale()); // same size at any zoom
-        node->stopAllActions();
-        node->runAction(CCMoveTo::create(.5f, pos));
+        c.target = pos;
+    }
+
+    void drawCursors(float dt) {
+        auto f = m_fields.self();
+        f->boxes->clear();
+        for (auto& [session, c] : f->cursors) {
+            if (m_playbackMode != PlaybackMode::Not) break;
+            auto color = ccc4FFromccc3B(playerColor(c.name));
+            for (auto const& id : f->selections[session.substr(0, 10)]) {
+                auto it = f->objects.find(id);
+                if (it == f->objects.end()) continue;
+                auto pos = it->second.obj->getPosition();
+                CCPoint a = pos + CCPoint{-16.f, -16.f}, b = pos + CCPoint{16.f, -16.f};
+                CCPoint d = pos + CCPoint{16.f, 16.f}, e = pos + CCPoint{-16.f, 16.f};
+                f->boxes->drawSegment(a, b, 1.f, color);
+                f->boxes->drawSegment(b, d, 1.f, color);
+                f->boxes->drawSegment(d, e, 1.f, color);
+                f->boxes->drawSegment(e, a, 1.f, color);
+            }
+        }
+        for (auto& [session, c] : m_fields->cursors) {
+            c.node->setVisible(m_playbackMode == PlaybackMode::Not);
+            c.shown = c.shown + (c.target - c.shown) * std::min(1.f, dt * 14.f);
+            c.node->setPosition(this->convertToNodeSpace(m_objectLayer->convertToWorldSpace(c.shown)));
+        }
     }
 
     void applySong(std::string const& data) {
@@ -369,7 +603,19 @@ class $modify(CollabEditor, LevelEditorLayer) {
         m_level->m_audioTrack = utils::numFromString<int>(data.substr(0, comma)).unwrapOr(0);
         m_level->m_songID = utils::numFromString<int>(data.substr(comma + 1)).unwrapOr(0);
         m_fields->song = data;
-        Notification::create("Song changed (download it in the song menu)")->show();
+        int song = m_level->m_songID;
+        auto music = MusicDownloadManager::sharedState();
+        if (song > 0 && !music->isSongDownloaded(song)) {
+            music->downloadSong(song);
+            Notification::create("Downloading your friend's song...")->show();
+        }
+    }
+
+    // removing an object that already left the level crashes the game
+    void removeSafe(GameObject* obj) {
+        if (!obj || !m_objects->containsObject(obj)) return;
+        if (obj->m_isSelected) m_editorUI->deselectAll();
+        this->removeObject(obj, true);
     }
 
     void applyObject(std::string const& id, std::string const& data) {
@@ -377,8 +623,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
         auto it = f->objects.find(id);
         if (it != f->objects.end()) {
             if (it->second.data == data) return;
-            if (it->second.obj->m_isSelected) m_editorUI->deselectAll();
-            this->removeObject(it->second.obj.data(), true);
+            this->removeSafe(it->second.obj.data());
             f->objects.erase(it);
         }
         if (data.empty()) return;
@@ -388,5 +633,13 @@ class $modify(CollabEditor, LevelEditorLayer) {
         auto obj = static_cast<GameObject*>(made->objectAtIndex(0));
         // store our own version of the string so it is not sent back
         f->objects[id] = {obj, std::string(obj->getSaveString(this))};
+    }
+};
+
+class $modify(CollabPause, EditorPauseLayer) {
+    bool init(LevelEditorLayer* layer) {
+        if (!EditorPauseLayer::init(layer)) return false;
+        static_cast<CollabEditor*>(layer)->flush();
+        return true;
     }
 };
