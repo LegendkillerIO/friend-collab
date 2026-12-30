@@ -24,6 +24,7 @@ static int randomInt(int min, int max) {
     return std::uniform_int_distribution<int>(min, max)(gen);
 }
 
+static std::string s_room; // set only when opened through the Collab menu
 static bool s_hosting = false; // only the host uploads its song, settings and colors first
 
 static std::string newCode() {
@@ -34,16 +35,14 @@ static std::string newCode() {
     return code;
 }
 
-static void openShared(std::string const& code, bool host, GJGameLevel* source = nullptr) {
+static void openShared(std::string const& code, bool host, GJGameLevel* source = nullptr,
+    std::string const& header = "") {
     s_hosting = host;
     std::string name = "Collab " + code;
-    GJGameLevel* level = nullptr;
-    for (auto l : CCArrayExt<GJGameLevel*>(LocalLevelManager::sharedState()->m_localLevels)) {
-        if (std::string(l->m_levelName) == name) level = l;
-    }
-    if (!level) {
-        level = GameLevelManager::sharedState()->createNewLevel();
-        level->m_levelName = name;
+    s_room = code;
+    auto level = GameLevelManager::sharedState()->createNewLevel();
+    level->m_levelName = name;
+    if (!header.empty()) level->m_levelString = header + ";"; // colors and settings load natively
         if (source) { // a copy, so the original stays untouched
             level->m_levelString = source->m_levelString;
             level->m_audioTrack = source->m_audioTrack;
@@ -51,7 +50,6 @@ static void openShared(std::string const& code, bool host, GJGameLevel* source =
             level->m_songIDs = source->m_songIDs;
             level->m_sfxIDs = source->m_sfxIDs;
         }
-    }
     CCDirector::sharedDirector()->replaceScene(
         CCTransitionFade::create(.5f, LevelEditorLayer::scene(level, false)));
 }
@@ -170,7 +168,27 @@ class CollabPopup : public geode::Popup {
             FLAlertLayer::create("Join", "Enter the room code from your host.", "OK")->show();
             return;
         }
-        openShared(code, false);
+        static auto* holder = new async::TaskHolder<web::WebResponse>();
+        auto req = web::WebRequest();
+        req.bodyJSON(matjson::makeObject({
+            {"room", code}, {"name", ""}, {"session", "fetch"},
+            {"since", 0}, {"ops", matjson::Value::array()}
+        }));
+        req.timeout(asp::Duration::fromSecs(30));
+        Notification::create("Loading room...")->show();
+        holder->spawn(req.post(SERVER), [code](web::WebResponse res) {
+            auto parsed = res.json();
+            if (!res.ok() || parsed.isErr()) {
+                Notification::create("Could not reach the server")->show();
+                return;
+            }
+            auto json = parsed.unwrap();
+            std::string header;
+            for (auto& op : json["ops"]) {
+                if (op["id"].asString().unwrapOr("") == "header") header = op["data"].asString().unwrapOr("");
+            }
+            openShared(code, false, nullptr, header);
+        });
     }
 
 public:
@@ -232,7 +250,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
         std::map<std::string, std::vector<std::string>> selections; // player -> object ids
         std::string mySelection, guides;
         CCDrawNode* boxes = nullptr;
-        bool host = false;
+        bool host = false, sendHeader = false;
         std::string settings;
         std::map<int, std::string> colors;
         int tick = 0;
@@ -243,11 +261,11 @@ class $modify(CollabEditor, LevelEditorLayer) {
 
     bool init(GJGameLevel* level, bool noUI) {
         if (!LevelEditorLayer::init(level, noUI)) return false;
-        std::string name = level->m_levelName;
-        if (!name.starts_with("Collab ")) return true;
+        if (s_room.empty()) return true;
 
         auto f = m_fields.self();
-        f->room = name.substr(7);
+        f->room = s_room;
+        s_room.clear();
         f->host = s_hosting;
         s_hosting = false;
         auto client = Mod::get()->getSavedValue<std::string>("client");
@@ -355,6 +373,11 @@ class $modify(CollabEditor, LevelEditorLayer) {
         }
     }
 
+    std::string headerData() {
+        std::string all = this->getLevelString();
+        return all.substr(0, all.find(';'));
+    }
+
     // collect what changed locally since the last tick
     void scan() {
         auto f = m_fields.self();
@@ -406,7 +429,15 @@ class $modify(CollabEditor, LevelEditorLayer) {
         // scan twice a second, send the cursor up to four times a second
         // big levels are scanned less often to avoid lag
         int every = 2 + m_objects->count() / 1500;
-        if (f->since > 0 && ++f->tick % every == 0) this->scan();
+        if (f->since > 0 && ++f->tick % every == 0) {
+            this->scan();
+            bool changed = f->sendHeader;
+            for (auto& [id, value] : f->pending) {
+                if (id == "settings" || id.starts_with("color:")) changed = true;
+            }
+            if (changed) f->pending["header"] = this->headerData();
+            f->sendHeader = false;
+        }
 
         f->task.spawn(this->makeRequest().post(SERVER),
             [this](web::WebResponse res) { this->onSync(res); });
@@ -473,26 +504,12 @@ class $modify(CollabEditor, LevelEditorLayer) {
         bool first = f->since == 0;
         f->pending.clear();
 
-        // joining a room that has content: the server copy replaces the local one
-        bool hasObjects = false;
-        for (auto& op : json["ops"]) {
-            auto id = op["id"].asString().unwrapOr("");
-            if (id != "song" && id != "settings" && id != "guides" &&
-                !id.starts_with("color:") && !id.starts_with("sel:")) hasObjects = true;
-        }
-        if (first && hasObjects) {
-            m_editorUI->deselectAll();
-            std::vector<GameObject*> old;
-            for (auto obj : CCArrayExt<GameObject*>(m_objects)) old.push_back(obj);
-            for (auto obj : old) this->removeSafe(obj);
-            f->objects.clear();
-        }
-
         for (auto& op : json["ops"]) {
             auto id = op["id"].asString().unwrapOr("");
             auto data = op["data"].asString().unwrapOr("");
             auto who = op["name"].asString().unwrapOr("?");
-            if (id == "song") this->applySong(data);
+            if (id == "header") continue; // used when joining
+            else if (id == "song") this->applySong(data);
             else if (id == "settings") { this->applySettings(data); f->settings = this->settingsData(); }
             else if (id == "guides") {
                 m_levelSettings->m_guidelineString = data;
@@ -516,6 +533,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
             if (!received.count("settings")) f->settings = "";
             if (!received.count("guides")) f->guides = "";
             if (!received.count("color:1000")) f->colors.clear();
+            if (!received.count("header")) f->sendHeader = true;
         }
 
         // since = 1 means "connected" even while the room is still empty
@@ -526,6 +544,7 @@ class $modify(CollabEditor, LevelEditorLayer) {
         for (auto& p : json["players"]) {
             auto name = p["name"].asString().unwrapOr("?");
             auto session = p["session"].asString().unwrapOr("");
+            if (name.empty()) continue;
             text += "\n" + name;
             if (session == f->session) { text += " (you)"; continue; }
             // an earlier visit of yours that the server still lists
